@@ -126,6 +126,19 @@ def admin_refresh(x_admin_token: str = Header(default="")):
 def health():
     return {"ok": True}
 
+@app.get("/api/speakers")
+def api_speakers():
+    conn = connect()
+    try:
+        rows = conn.execute(
+            "SELECT speaker, COUNT(*) AS n FROM chunks "
+            "WHERE speaker != 'Unattributed' "
+            "GROUP BY speaker ORDER BY speaker"
+        ).fetchall()
+    finally:
+        conn.close()
+    return [dict(r) for r in rows]
+
 
 # ------------------------- Frontend -------------------------
 
