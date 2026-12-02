@@ -41,7 +41,7 @@
   <p>Search the indexed minutes by keyword, speaker and date.</p>
 </header>
 <div class="wrap">
-  <form onsubmit="return doSearch(1)">
+  <form id="f">
     <input id="q" type="search" placeholder="e.g. Brisbane Metro, electric buses, e-mobility…" autofocus>
     <div class="row">
       <select id="speaker"><option value="">Any speaker</option></select>
@@ -73,11 +73,14 @@ async function doSearch(p) {
 }
 
 // Cancel the default form submission — the async/Promise bug lived here
-document.getElementById('f').addEventListener('submit', e => {
-  e.preventDefault();
-  doSearch(1);
+document.addEventListener('DOMContentLoaded', () => {
+  document.getElementById('f').addEventListener('submit', e => {
+    e.preventDefault();
+    doSearch(1);
+  });
+  loadSpeakers();
 });
-
+  
 // Populate speakers from the database on page load
 async function loadSpeakers() {
   try {
@@ -94,7 +97,6 @@ async function loadSpeakers() {
     console.error('Could not load speakers', err);
   }
 }
-loadSpeakers();
 
 function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML;}
 
