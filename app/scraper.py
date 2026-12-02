@@ -33,10 +33,17 @@ DATE_RE = re.compile(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})")
 #   "The LORD MAYOR (Cr Adrian Schrinner): ..."
 #   "Cr Steve Griffiths: ..."   /   "Ms Jane Doe: ..."
 SPEAKER_RE = re.compile(
-    r"^\s*(?:The\s+)?(?:(?:LORD MAYOR|Deputy Mayor|CHAIRPERSON|CHAIR|"
-    r"(?:Mr|Ms|Mrs|Dr)\s+[A-Z][a-zA-Z'\-]+(?:\s+[A-Z][a-zA-Z'\-]+)*|"
-    r"Cr\.?\s+[A-Z][a-zA-Z'\-]+(?:\s+[A-Z][a-zA-Z'\-]+)+))"
-    r"(?:\s*\(([^)]{0,120})\))?\s*[:\u2014]",
+    r"(?:^|(?<=[.!?\n]))[ \t]*"
+    r"(?:"
+    r"(?:The\s+)?(?:Right\s+Honourable\s*,?\s*)?(?:the\s+)?LORD\s+MAYOR"
+    r"|(?:The\s+)?(?:DEPUTY\s+MAYOR|Deputy\s+Mayor)"
+    r"|(?:The\s+)?CHAIRPERSON"
+    r"|Chair(?:person|man)?"
+    r"|(?:Cr\.?|Councillor)\s+(?:[A-Z][a-zA-Z'\-]+\s+){0,3}[A-Z][A-Z'\-]+"
+    r"|(?:Mr|Ms|Mrs|Dr)\.?\s+(?:[A-Z][a-zA-Z'\-]+\s+){0,3}[A-Z][A-Z'\-]+"
+    r")"
+    r"(?:\s*\(([^)]{0,120})\))?"
+    r"\s*[:\u2014]",
     re.MULTILINE,
 )
 
