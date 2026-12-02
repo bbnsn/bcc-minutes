@@ -41,7 +41,7 @@
   <p>Search the indexed minutes by keyword, speaker and date.</p>
 </header>
 <div class="wrap">
-  <form id="f" onsubmit="return doSearch(1)">
+  <form onsubmit="return doSearch(1)">
     <input id="q" type="search" placeholder="e.g. Brisbane Metro, electric buses, e-mobility…" autofocus>
     <div class="row">
       <select id="speaker"><option value="">Any speaker</option></select>
@@ -57,6 +57,7 @@
 
 <script>
 let lastPage = 1;
+
 async function doSearch(p) {
   lastPage = p || 1;
   const params = new URLSearchParams({
@@ -69,19 +70,35 @@ async function doSearch(p) {
   const res = await fetch('/api/search?' + params.toString());
   const data = await res.json();
   render(data);
-  return false;
 }
-function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML;}
-function render(d) {
-  // populate speaker dropdown once
-  const sel = document.getElementById('speaker');
-  const cur = sel.value;
-  if (sel.options.length <= 1 && d.speakers.length) {
-    for (const s of d.speakers) {
-      const o = document.createElement('option'); o.value = s; o.textContent = s; sel.appendChild(o);
+
+// Cancel the default form submission — the async/Promise bug lived here
+document.getElementById('f').addEventListener('submit', e => {
+  e.preventDefault();
+  doSearch(1);
+});
+
+// Populate speakers from the database on page load
+async function loadSpeakers() {
+  try {
+    const res = await fetch('/api/speakers');
+    const speakers = await res.json();
+    const sel = document.getElementById('speaker');
+    for (const s of speakers) {
+      const o = document.createElement('option');
+      o.value = s.speaker;
+      o.textContent = `${s.speaker} (${s.n})`;
+      sel.appendChild(o);
     }
-    sel.value = cur;
+  } catch (err) {
+    console.error('Could not load speakers', err);
   }
+}
+loadSpeakers();
+
+function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML;}
+
+function render(d) {
   document.getElementById('meta').innerHTML =
     `<span>${d.total.toLocaleString()} matching passages · `
     + `${d.stats.docs.toLocaleString()} documents indexed</span>`;
@@ -100,7 +117,6 @@ function render(d) {
       </div>
       <div class="text">${r.snip}</div>
     </div>`).join('');
-  // pager
   const pages = Math.ceil(d.total / d.per_page);
   let pager = '';
   if (pages > 1) {
