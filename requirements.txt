@@ -5,3 +5,4 @@ beautifulsoup4==4.12.*
 pypdf==4.3.*
 apscheduler==3.10.*
 jinja2==3.1.*
+cryptography>=3.1
