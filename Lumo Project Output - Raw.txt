@@ -1,0 +1,700 @@
+# Brisbane City Council — Meeting Minutes Search
+
+Full-stack app that:
+1. Scrapes the Brisbane City Council "Council and standing committee meetings" page for minutes PDFs.
+2. Downloads every PDF found, extracts the text, and indexes it into SQLite (FTS5 full-text search).
+3. Re-checks the page **once a week** for new minutes and indexes them automatically.
+4. Serves a search frontend where users can filter by **keyword, speaker, and date range**.
+
+Project layout:
+
+```
+bcc-minutes/
+├── app/
+│   ├── __init__.py
+│   ├── config.py          # settings / constants
+│   ├── db.py              # SQLite + FTS5 schema (triggers keep FTS in sync)
+│   ├── scraper.py         # download PDFs, extract + index text
+│   ├── scheduler.py       # weekly APScheduler job
+│   ├── main.py            # FastAPI app + /api/search
+│   └── templates/
+│       └── index.html     # search UI (vanilla JS, no build step)
+├── data/                  # created at runtime: SQLite db + downloaded PDFs
+├── requirements.txt
+├── Dockerfile
+├── docker-compose.yml
+└── README.md
+```
+
+===== requirements.txt =====
+fastapi==0.115.*
+uvicorn[standard]==0.30.*
+httpx==0.27.*
+beautifulsoup4==4.12.*
+pypdf==4.3.*
+apscheduler==3.10.*
+jinja2==3.1.*
+===== app/config.py =====
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+DATA_DIR = BASE_DIR / "data"
+PDF_DIR = DATA_DIR / "pdfs"
+DB_PATH = DATA_DIR / "minutes.db"
+
+MEETINGS_PAGE_URL = (
+    "https://www.brisbane.qld.gov.au/about-council/governance-and-strategy/"
+    "council-and-standing-committee-meetings"
+)
+
+# Weekly check interval in days (7 = every week)
+SCRAPE_INTERVAL_DAYS = int(os.environ.get("SCRAPE_INTERVAL_DAYS", "7"))
+
+# Optional shared secret required to trigger a manual re-index via /admin/refresh
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")
+
+# Be a polite crawler: generous timeout, no parallel hammering
+HTTP_TIMEOUT = 60
+USER_AGENT = "BCC-Minutes-Search/1.0 (public-interest search engine)"
+===== app/db.py =====
+import sqlite3
+from contextlib import contextmanager
+
+from .config import DB_PATH
+
+# The `chunks` table owns the text; chunks_fts is an external-content FTS5
+# mirror of it. Triggers keep the two perfectly in sync, so application code
+# only ever writes to `documents` and `chunks`.
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS documents (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    url           TEXT UNIQUE NOT NULL,
+    title         TEXT NOT NULL,
+    meeting_date  TEXT,            -- YYYY-MM-DD, may be null
+    meeting_type  TEXT,             -- 'Council' / 'Committee' / ...
+    pdf_path      TEXT,
+    fetched_at    TEXT DEFAULT (datetime('now'))
+);
+
+CREATE TABLE IF NOT EXISTS chunks (
+    id       INTEGER PRIMARY KEY AUTOINCREMENT,
+    doc_id   INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+    page_no  INTEGER,
+    speaker  TEXT NOT NULL DEFAULT 'Unattributed',
+    text     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_doc ON chunks(doc_id);
+CREATE INDEX IF NOT EXISTS idx_chunks_speaker ON chunks(speaker);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+    text,
+    content='chunks',
+    content_rowid='id',
+    tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
+    INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text);
+END;
+"""
+
+
+def connect() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+@contextmanager
+def get_db():
+    conn = connect()
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db():
+    with get_db() as db:
+        db.executescript(SCHEMA)
+===== app/scraper.py =====
+"""
+Crawler + indexer.
+
+Pipeline:
+  meetings page -> find PDF links -> download unseen PDFs -> extract text
+  -> split into chunks attributed to speakers (heuristic) -> index into FTS5.
+"""
+import hashlib
+import logging
+import re
+from datetime import datetime
+
+import httpx
+from bs4 import BeautifulSoup
+from pypdf import PdfReader
+
+from .config import MEETINGS_PAGE_URL, PDF_DIR, HTTP_TIMEOUT, USER_AGENT
+from .db import get_db, init_db
+
+log = logging.getLogger(__name__)
+
+MONTHS = {
+    m.lower(): i
+    for i, m in enumerate(
+        ["January", "February", "March", "April", "May", "June",
+         "July", "August", "September", "October", "November", "December"], start=1)
+}
+
+# Date like "3 November 2026" appearing in the link text
+DATE_RE = re.compile(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})")
+
+# Speaker markers as used in council minutes, e.g.:
+#   "The LORD MAYOR (Cr Adrian Schrinner): ..."
+#   "Cr Steve Griffiths: ..."   /   "Ms Jane Doe: ..."
+SPEAKER_RE = re.compile(
+    r"^\s*(?:The\s+)?(?:(?:LORD MAYOR|Deputy Mayor|CHAIRPERSON|CHAIR|"
+    r"(?:Mr|Ms|Mrs|Dr)\s+[A-Z][a-zA-Z'\-]+(?:\s+[A-Z][a-zA-Z'\-]+)*|"
+    r"Cr\.?\s+[A-Z][a-zA-Z'\-]+(?:\s+[A-Z][a-zA-Z'\-]+)+))"
+    r"(?:\s*\(([^)]{0,120})\))?\s*[:\u2014]",
+    re.MULTILINE,
+)
+
+CHUNK_WORDS = 220  # approximate words per chunk for unattributed text
+
+
+def classify_link(href: str, text: str):
+    """Return (meeting_type, is_minutes) inferred from link text/URL."""
+    t = text.lower() + " " + href.lower()
+    if "council minutes" in t or ("minutes" in t and "council" in t):
+        return "Council", True
+    if "minutes" in t:
+        return "Committee", True
+    return None, False
+
+
+def parse_date(text: str):
+    m = DATE_RE.search(text)
+    if not m:
+        return None
+    day, month, year = m.groups()
+    month_num = MONTHS.get(month.lower())
+    if not month_num:
+        return None
+    try:
+        return datetime(int(year), month_num, int(day)).strftime("%Y-%m-%d")
+    except ValueError:
+        return None
+
+
+def find_pdfs(html: str, base_url: str):
+    """Yield dicts {url, title, meeting_date, meeting_type}."""
+    soup = BeautifulSoup(html, "html.parser")
+    seen = set()
+    for a in soup.find_all("a", href=True):
+        href, text = a["href"], a.get_text(" ", strip=True)
+        if ".pdf" not in href.lower():
+            continue
+        url = httpx.URL(base_url).join(href)
+        u = str(url)
+        if u in seen:
+            continue
+        seen.add(u)
+        meeting_type, is_minutes = classify_link(u, text)
+        if not is_minutes:
+            continue
+        yield {
+            "url": u,
+            "title": text or u.rsplit("/", 1)[-1],
+            "meeting_date": parse_date(text),
+            "meeting_type": meeting_type or "Unknown",
+        }
+
+
+def extract_pages(pdf_bytes: bytes):
+    """Yield (page_number, text)."""
+    import io
+    reader = PdfReader(io.BytesIO(pdf_bytes))
+    for i, page in enumerate(reader.pages, start=1):
+        try:
+            text = page.extract_text() or ""
+        except Exception:
+            log.warning("Could not extract page %d", i, exc_info=True)
+            text = ""
+        if text.strip():
+            yield i, text
+
+
+def _word_chunks(text: str, words=CHUNK_WORDS):
+    tokens = text.split()
+    for i in range(0, len(tokens), words):
+        yield " ".join(tokens[i: i + words])
+
+
+def chunk_by_speaker(page_text: str):
+    """
+    Split a page's text into utterances where a speaker marker is detected.
+    Heuristic fallback: fixed-size word chunks labelled 'Unattributed'.
+    Returns list of (speaker, text).
+    """
+    matches = list(SPEAKER_RE.finditer(page_text))
+    chunks = []
+    if matches:
+        head = page_text[: matches[0].start()].strip()
+        for piece in _word_chunks(head):
+            chunks.append(("Unattributed", piece))
+        for i, m in enumerate(matches):
+            name = (m.group(1) or m.group(0)).rstrip(":\u2014 \n").strip()
+            end = matches[i + 1].start() if i + 1 < len(matches) else len(page_text)
+            body = page_text[m.end(): end].strip()
+            chunks.append((name, body))
+    else:
+        chunks.extend(("Unattributed", c) for c in _word_chunks(page_text))
+    return [(s, t) for s, t in chunks if t.strip()]
+
+
+def index_document(db, meta: dict, pdf_bytes: bytes) -> int:
+    """Insert document + chunk rows. Triggers populate the FTS index."""
+    PDF_DIR.mkdir(parents=True, exist_ok=True)
+    fname = hashlib.sha1(meta["url"].encode()).hexdigest()[:16] + ".pdf"
+    path = PDF_DIR / fname
+    path.write_bytes(pdf_bytes)
+
+    cur = db.execute(
+        "INSERT INTO documents (url, title, meeting_date, meeting_type, pdf_path) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (meta["url"], meta["title"], meta["meeting_date"],
+         meta["meeting_type"], str(path)),
+    )
+    doc_id = cur.lastrowid
+
+    count = 0
+    for page_no, page_text in extract_pages(pdf_bytes):
+        for speaker, body in chunk_by_speaker(page_text):
+            db.execute(
+                "INSERT INTO chunks (doc_id, page_no, speaker, text) "
+                "VALUES (?, ?, ?, ?)",
+                (doc_id, page_no, speaker, body),
+            )
+            count += 1
+    log.info("Indexed '%s': %d chunks", meta["title"], count)
+    return doc_id
+
+
+def run_scrape(full_refresh: bool = False) -> dict:
+    """Main entry: fetch page, download new PDFs, index them."""
+    init_db()
+    stats = {"found": 0, "indexed": 0, "skipped": 0, "errors": 0}
+    with httpx.Client() as client:
+        r = client.get(MEETINGS_PAGE_URL, headers={"User-Agent": USER_AGENT},
+                       follow_redirects=True, timeout=HTTP_TIMEOUT)
+        r.raise_for_status()
+        docs = list(find_pdfs(r.text, MEETINGS_PAGE_URL))
+
+        with get_db() as db:
+            if full_refresh:
+                db.execute("DELETE FROM documents")  # cascades to chunks; triggers clean FTS
+            known = {row["url"] for row in db.execute("SELECT url FROM documents")}
+
+        stats["found"] = len(docs)
+        for meta in docs:
+            if meta["url"] in known:
+                stats["skipped"] += 1
+                continue
+            try:
+                pdf_bytes = _download(client, meta["url"])
+                with get_db() as db:
+                    index_document(db, meta, pdf_bytes)
+                stats["indexed"] += 1
+            except Exception:
+                log.exception("Failed to index %s", meta["url"])
+                stats["errors"] += 1
+    return stats
+
+
+def _download(client: httpx.Client, url: str) -> bytes:
+    r = client.get(url, headers={"User-Agent": USER_AGENT},
+                   follow_redirects=True, timeout=HTTP_TIMEOUT)
+    r.raise_for_status()
+    return r.content
+===== app/scheduler.py =====
+import logging
+
+from apscheduler.schedulers.background import BackgroundScheduler
+
+from .config import SCRAPE_INTERVAL_DAYS
+from .scraper import run_scrape
+
+log = logging.getLogger(__name__)
+
+
+def start_scheduler() -> BackgroundScheduler:
+    sched = BackgroundScheduler(timezone="Australia/Brisbane")
+    sched.add_job(
+        run_scrape,
+        trigger="interval",
+        days=SCRAPE_INTERVAL_DAYS,
+        id="weekly-scrape",
+        max_instances=1,
+        coalesce=True,
+    )
+    sched.start()
+    log.info("Weekly scrape scheduled every %d days", SCRAPE_INTERVAL_DAYS)
+    return sched
+===== app/main.py =====
+import logging
+
+from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi.responses import HTMLResponse
+from fastapi.templating import Jinja2Templates
+
+from .config import ADMIN_TOKEN, DATA_DIR
+from .db import connect, init_db
+from .scheduler import start_scheduler
+from .scraper import run_scrape
+
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger(__name__)
+
+app = FastAPI(title="Brisbane City Council Minutes Search")
+templates = Jinja2Templates(directory="app/templates")
+
+
+@app.on_event("startup")
+def startup():
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    init_db()
+    # Index once on boot if the DB is empty, then let the weekly job take over.
+    conn = connect()
+    try:
+        n = conn.execute("SELECT COUNT(*) AS n FROM documents").fetchone()["n"]
+    finally:
+        conn.close()
+    if n == 0:
+        log.info("Empty database — running initial scrape...")
+        run_scrape()
+    start_scheduler()
+
+
+# ------------------------- API -------------------------
+
+@app.get("/api/search")
+def api_search(
+    q: str = Query("", description="Keyword query"),
+    speaker: str = Query("", description="Exact speaker filter"),
+    frm: str = Query("", alias="from", description="YYYY-MM-DD"),
+    to: str = Query("", description="YYYY-MM-DD"),
+    page: int = Query(1, ge=1),
+    per_page: int = Query(20, ge=1, le=100),
+):
+    where, params = [], []
+    if q.strip():
+        where.append("chunks_fts MATCH ?")
+        params.append(_fts_query(q))
+    if speaker.strip():
+        where.append("c.speaker = ?")
+        params.append(speaker.strip())
+    if frm:
+        where.append("d.meeting_date >= ?")
+        params.append(frm)
+    if to:
+        where.append("d.meeting_date <= ?")
+        params.append(to)
+    clause = ("WHERE " + " AND ".join(where)) if where else ""
+
+    conn = connect()
+    try:
+        total = conn.execute(
+            f"""SELECT COUNT(*) AS n
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.rowid
+                JOIN documents d ON d.id = c.doc_id
+                {clause}""",
+            params,
+        ).fetchone()["n"]
+
+        offset = (page - 1) * per_page
+        rows = conn.execute(
+            f"""SELECT
+                  snippet(chunks_fts, 0, '<mark>', '</mark>', '…', 24) AS snip,
+                  c.speaker, c.page_no,
+                  d.title, d.meeting_date, d.meeting_type, d.url
+                FROM chunks_fts
+                JOIN chunks c ON c.id = chunks_fts.rowid
+                JOIN documents d ON d.id = c.doc_id
+                {clause}
+                ORDER BY d.meeting_date DESC
+                LIMIT ? OFFSET ?""",
+            params + [per_page, offset],
+        ).fetchall()
+
+        speakers = [
+            r["speaker"] for r in conn.execute(
+                "SELECT DISTINCT speaker FROM chunks "
+                "WHERE speaker != 'Unattributed' ORDER BY speaker"
+            )
+        ]
+        stats = conn.execute(
+            "SELECT (SELECT COUNT(*) FROM documents) AS docs, "
+            "(SELECT COUNT(*) FROM chunks) AS chunks"
+        ).fetchone()
+    finally:
+        conn.close()
+
+    return {
+        "total": total, "page": page, "per_page": per_page,
+        "results": [dict(r) for r in rows],
+        "speakers": speakers,
+        "stats": dict(stats),
+    }
+
+
+def _fts_query(q: str) -> str:
+    """
+    Make user queries FTS-friendly:
+      * plain words -> prefix search ("metr" matches metro/metropolitan)
+      * quoted phrases are preserved
+    """
+    tokens = q.replace('"', " ").split()
+    return " ".join(f'"{t}"*' for t in tokens)
+
+
+@app.post("/admin/refresh")
+def admin_refresh(x_admin_token: str = Header(default="")):
+    if ADMIN_TOKEN and x_admin_token != ADMIN_TOKEN:
+        raise HTTPException(status_code=403, detail="Forbidden")
+    return run_scrape()
+
+
+@app.get("/health")
+def health():
+    return {"ok": True}
+
+
+# ------------------------- Frontend -------------------------
+
+@app.get("/", response_class=HTMLResponse)
+def index(request: Request):
+    return templates.TemplateResponse("index.html", {"request": request})
+===== app/templates/index.html =====
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brisbane City Council — Meeting Minutes Search</title>
+<style>
+  :root { --purple:#6d4aff; --ink:#23203a; --muted:#6b6890; --bg:#f6f5ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+         background:var(--bg); color:var(--ink); }
+  header { background:var(--purple); color:#fff; padding:28px 16px 22px; text-align:center; }
+  header h1 { margin:0 0 4px; font-size:1.5rem; }
+  header p { margin:0; opacity:.85; font-size:.9rem; }
+  .wrap { max-width:860px; margin:0 auto; padding:20px 16px 60px; }
+  form { display:grid; grid-template-columns:1fr; gap:10px; background:#fff;
+         padding:16px; border-radius:12px; box-shadow:0 1px 4px rgba(0,0,0,.08); }
+  .row { display:flex; gap:10px; flex-wrap:wrap; }
+  input, select { padding:9px 12px; border:1px solid #d5d2ea; border-radius:8px;
+                  font-size:.95rem; flex:1; min-width:140px; }
+  button { background:var(--purple); color:#fff; border:0; border-radius:8px;
+           padding:10px 22px; font-size:.95rem; cursor:pointer; }
+  button:hover { filter:brightness(1.08); }
+  .meta { color:var(--muted); font-size:.85rem; margin:14px 2px 8px;
+          display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; }
+  .result { background:#fff; border-radius:10px; padding:14px 16px; margin-bottom:12px;
+            box-shadow:0 1px 3px rgba(0,0,0,.06); }
+  .result .head { font-size:.8rem; color:var(--muted); margin-bottom:6px;
+                  display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .result .speaker { color:var(--purple); font-weight:600; }
+  .result .text { line-height:1.55; font-size:.95rem; }
+  mark { background:#ffe9a8; padding:0 2px; border-radius:3px; }
+  .pager { display:flex; gap:8px; justify-content:center; margin-top:16px; align-items:center; }
+  .empty { text-align:center; color:var(--muted); padding:30px 0; }
+  a { color:var(--purple); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Brisbane City Council — Meeting Minutes Search</h1>
+  <p>Search the indexed minutes by keyword, speaker and date.</p>
+</header>
+<div class="wrap">
+  <form id="f" onsubmit="return doSearch(1)">
+    <input id="q" type="search" placeholder="e.g. Brisbane Metro, electric buses, e-mobility…" autofocus>
+    <div class="row">
+      <select id="speaker"><option value="">Any speaker</option></select>
+      <input id="from" type="date" title="From date">
+      <input id="to" type="date" title="To date">
+      <button type="submit">Search</button>
+    </div>
+  </form>
+  <div class="meta" id="meta"></div>
+  <div id="results"><div class="empty">Enter a search term to begin.</div></div>
+  <div class="pager" id="pager"></div>
+</div>
+
+<script>
+let lastPage = 1;
+async function doSearch(p) {
+  lastPage = p || 1;
+  const params = new URLSearchParams({
+    q: document.getElementById('q').value,
+    speaker: document.getElementById('speaker').value,
+    from: document.getElementById('from').value,
+    to: document.getElementById('to').value,
+    page: lastPage
+  });
+  const res = await fetch('/api/search?' + params.toString());
+  const data = await res.json();
+  render(data);
+  return false;
+}
+function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML;}
+function render(d) {
+  // populate speaker dropdown once
+  const sel = document.getElementById('speaker');
+  const cur = sel.value;
+  if (sel.options.length <= 1 && d.speakers.length) {
+    for (const s of d.speakers) {
+      const o = document.createElement('option'); o.value = s; o.textContent = s; sel.appendChild(o);
+    }
+    sel.value = cur;
+  }
+  document.getElementById('meta').innerHTML =
+    `<span>${d.total.toLocaleString()} matching passages · `
+    + `${d.stats.docs.toLocaleString()} documents indexed</span>`;
+  const box = document.getElementById('results');
+  if (!d.results.length) {
+    box.innerHTML = '<div class="empty">No results. Try fewer or different words.</div>';
+    document.getElementById('pager').innerHTML = ''; return;
+  }
+  box.innerHTML = d.results.map(r => `
+    <div class="result">
+      <div class="head">
+        <span><span class="speaker">${esc(r.speaker)}</span>
+          ${r.meeting_date ? ' · ' + r.meeting_date : ''} · ${esc(r.meeting_type)}</span>
+        <span>${esc(r.title)} (p.${r.page_no}) ·
+          <a href="${esc(r.url)}" target="_blank" rel="noopener">original PDF</a></span>
+      </div>
+      <div class="text">${r.snip}</div>
+    </div>`).join('');
+  // pager
+  const pages = Math.ceil(d.total / d.per_page);
+  let pager = '';
+  if (pages > 1) {
+    if (lastPage > 1) pager += `<button onclick="doSearch(${lastPage-1})">‹ Prev</button>`;
+    pager += `<span style="color:var(--muted)">Page ${lastPage} of ${pages}</span>`;
+    if (lastPage < pages) pager += `<button onclick="doSearch(${lastPage+1})">Next ›</button>`;
+  }
+  document.getElementById('pager').innerHTML = pager;
+}
+</script>
+</body>
+</html>
+===== Dockerfile =====
+FROM python:3.12-slim
+
+WORKDIR /srv/app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+COPY app ./app
+
+ENV PYTHONUNBUFFERED=1
+EXPOSE 8000
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+===== docker-compose.yml =====
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/srv/app/data          # persist the DB + PDFs across restarts
+    environment:
+      - ADMIN_TOKEN=change-me         # token for POST /admin/refresh
+      - SCRAPE_INTERVAL_DAYS=7
+    restart: unless-stopped
+===== README.md =====
+# Deploying (Oracle Cloud Always Free — Sydney region)
+
+## Why this host
+Oracle Cloud's Always Free tier is the only genuinely free option that gives you
+persistent storage, background scheduling, and PDF processing on a full VM — and
+you can pin it to the **Sydney (ap-sydney-1)** region so all data stays in
+Australia. Typical free PaaS tiers (Render, Fly, Vercel) sleep, wipe disk, or
+gate scheduled jobs behind paid plans, and none are AU-hosted.
+
+## 1. Provision the VM
+1. Create an Oracle Cloud account; choose home region **Australia East (Sydney)** —
+   this cannot be changed later, so pick it at signup.
+2. Compute > Create instance. Ampere A1 shape, 1 OCPU / 6 GB is plenty.
+   Select **Ubuntu 22.04** and add your SSH key.
+3. In the VCN security list, open inbound TCP port 80 (and 22 for SSH).
+
+## 2. Install & run
+```bash
+ssh ubuntu@<VM_PUBLIC_IP>
+sudo apt update && sudo apt install -y docker.io docker-compose-v2
+git clone <your-repo> bcc-minutes && cd bcc-minutes
+sudo docker compose up -d --build
+# Wait a few minutes: on first boot the app downloads + indexes all minutes.
+curl localhost:8000/health
+```
+
+## 3. First indexing & weekly schedule
+The app indexes everything on first boot (if the DB is empty), then APScheduler
+re-runs `run_scrape()` every 7 days in the Australia/Brisbane timezone.
+To re-index manually at any time:
+
+```bash
+curl -X POST localhost:8000/admin/refresh -H "X-Admin-Token: change-me"
+```
+
+## 4. Public access (optional but recommended)
+Install Caddy for automatic HTTPS on port 80/443 with a domain you point at the VM:
+
+```
+yourdomain.au {
+    reverse_proxy localhost:8000
+}
+```
+
+## Running without Docker
+```bash
+python -m venv .venv && source .venv/bin/activate
+pip install -r requirements.txt
+uvicorn app.main:app --host 0.0.0.0 --port 8000
+```
+For the weekly job you can instead use cron and drop the scheduler:
+```
+0 3 * * 1 cd /srv/app && .venv/bin/python -c "from app.scraper import run_scrape; run_scrape()"
+```
+
+## Notes & caveats
+* All indexed material is public information published by Brisbane City Council.
+  Check the Council's website terms of use before offering the service publicly.
+* The crawler is deliberately gentle: one HTML page + new PDFs only, once per week
+  (or on manual refresh).
+* Speaker attribution is a heuristic — PDF extraction of council minutes is messy.
+  Text that can't be confidently attributed is indexed as "Unattributed" but is
+  still fully searchable by keyword and date.
+* If a PDF link's link-text lacks a readable date, the meeting_date may be null;
+  those still surface in keyword searches.
+===== app/__init__.py =====

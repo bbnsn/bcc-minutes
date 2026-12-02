@@ -1,0 +1,11 @@
+services:
+  web:
+    build: .
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./data:/srv/app/data          # persist the DB + PDFs across restarts
+    environment:
+      - ADMIN_TOKEN=change-me         # token for POST /admin/refresh
+      - SCRAPE_INTERVAL_DAYS=7
+    restart: unless-stopped

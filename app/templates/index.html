@@ -1,0 +1,115 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Brisbane City Council — Meeting Minutes Search</title>
+<style>
+  :root { --purple:#6d4aff; --ink:#23203a; --muted:#6b6890; --bg:#f6f5ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;
+         background:var(--bg); color:var(--ink); }
+  header { background:var(--purple); color:#fff; padding:28px 16px 22px; text-align:center; }
+  header h1 { margin:0 0 4px; font-size:1.5rem; }
+  header p { margin:0; opacity:.85; font-size:.9rem; }
+  .wrap { max-width:860px; margin:0 auto; padding:20px 16px 60px; }
+  form { display:grid; grid-template-columns:1fr; gap:10px; background:#fff;
+         padding:16px; border-radius:12px; box-shadow:0 1px 4px rgba(0,0,0,.08); }
+  .row { display:flex; gap:10px; flex-wrap:wrap; }
+  input, select { padding:9px 12px; border:1px solid #d5d2ea; border-radius:8px;
+                  font-size:.95rem; flex:1; min-width:140px; }
+  button { background:var(--purple); color:#fff; border:0; border-radius:8px;
+           padding:10px 22px; font-size:.95rem; cursor:pointer; }
+  button:hover { filter:brightness(1.08); }
+  .meta { color:var(--muted); font-size:.85rem; margin:14px 2px 8px;
+          display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; }
+  .result { background:#fff; border-radius:10px; padding:14px 16px; margin-bottom:12px;
+            box-shadow:0 1px 3px rgba(0,0,0,.06); }
+  .result .head { font-size:.8rem; color:var(--muted); margin-bottom:6px;
+                  display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap; }
+  .result .speaker { color:var(--purple); font-weight:600; }
+  .result .text { line-height:1.55; font-size:.95rem; }
+  mark { background:#ffe9a8; padding:0 2px; border-radius:3px; }
+  .pager { display:flex; gap:8px; justify-content:center; margin-top:16px; align-items:center; }
+  .empty { text-align:center; color:var(--muted); padding:30px 0; }
+  a { color:var(--purple); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Brisbane City Council — Meeting Minutes Search</h1>
+  <p>Search the indexed minutes by keyword, speaker and date.</p>
+</header>
+<div class="wrap">
+  <form id="f" onsubmit="return doSearch(1)">
+    <input id="q" type="search" placeholder="e.g. Brisbane Metro, electric buses, e-mobility…" autofocus>
+    <div class="row">
+      <select id="speaker"><option value="">Any speaker</option></select>
+      <input id="from" type="date" title="From date">
+      <input id="to" type="date" title="To date">
+      <button type="submit">Search</button>
+    </div>
+  </form>
+  <div class="meta" id="meta"></div>
+  <div id="results"><div class="empty">Enter a search term to begin.</div></div>
+  <div class="pager" id="pager"></div>
+</div>
+
+<script>
+let lastPage = 1;
+async function doSearch(p) {
+  lastPage = p || 1;
+  const params = new URLSearchParams({
+    q: document.getElementById('q').value,
+    speaker: document.getElementById('speaker').value,
+    from: document.getElementById('from').value,
+    to: document.getElementById('to').value,
+    page: lastPage
+  });
+  const res = await fetch('/api/search?' + params.toString());
+  const data = await res.json();
+  render(data);
+  return false;
+}
+function esc(s){const d=document.createElement('div');d.textContent=s??'';return d.innerHTML;}
+function render(d) {
+  // populate speaker dropdown once
+  const sel = document.getElementById('speaker');
+  const cur = sel.value;
+  if (sel.options.length <= 1 && d.speakers.length) {
+    for (const s of d.speakers) {
+      const o = document.createElement('option'); o.value = s; o.textContent = s; sel.appendChild(o);
+    }
+    sel.value = cur;
+  }
+  document.getElementById('meta').innerHTML =
+    `<span>${d.total.toLocaleString()} matching passages · `
+    + `${d.stats.docs.toLocaleString()} documents indexed</span>`;
+  const box = document.getElementById('results');
+  if (!d.results.length) {
+    box.innerHTML = '<div class="empty">No results. Try fewer or different words.</div>';
+    document.getElementById('pager').innerHTML = ''; return;
+  }
+  box.innerHTML = d.results.map(r => `
+    <div class="result">
+      <div class="head">
+        <span><span class="speaker">${esc(r.speaker)}</span>
+          ${r.meeting_date ? ' · ' + r.meeting_date : ''} · ${esc(r.meeting_type)}</span>
+        <span>${esc(r.title)} (p.${r.page_no}) ·
+          <a href="${esc(r.url)}" target="_blank" rel="noopener">original PDF</a></span>
+      </div>
+      <div class="text">${r.snip}</div>
+    </div>`).join('');
+  // pager
+  const pages = Math.ceil(d.total / d.per_page);
+  let pager = '';
+  if (pages > 1) {
+    if (lastPage > 1) pager += `<button onclick="doSearch(${lastPage-1})">‹ Prev</button>`;
+    pager += `<span style="color:var(--muted)">Page ${lastPage} of ${pages}</span>`;
+    if (lastPage < pages) pager += `<button onclick="doSearch(${lastPage+1})">Next ›</button>`;
+  }
+  document.getElementById('pager').innerHTML = pager;
+}
+</script>
+</body>
+</html>

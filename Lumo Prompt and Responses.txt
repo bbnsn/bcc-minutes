@@ -1,0 +1,27 @@
+act as a web developer. build me a website (front-end and backend) that creates a contextualised database of brisbane city council minutes, and populates the "meeting minutes" database by pulling the PDF minutes from (https://www.brisbane.qld.gov.au/about-council/governance-and-strategy/council-and-standing-committee-meetings#minutes), initially pulling all available minutes, and then checking for new minutes every week. the front-end will present a search engine of the database, allowing users to search the "meeting minutes" database for comments by speaker, date, or topic.
+the website should be created in a format to be uploaded/installed on a free website hosting platform that you recommend, ideally where the content is hosted within the Australian regulatory domain/borders.
+
+---
+
+This is a great fit for a small, self-contained full-stack project. Here's my recommended architecture and the complete, ready-to-deploy codebase.
+
+**Hosting recommendation (free + Australian data residency):** Oracle Cloud **Always Free** tier, provisioned in the **Sydney region (`ap-sydney-1`)**. It gives you a genuine always-free ARM VM (4 OCPU / 24 GB RAM), which matters here because you need: (1) persistent storage for a database, (2) a weekly scheduled scrape, and (3) PDF text extraction — none of which work well on typical "free" PaaS tiers (Render/Fly/Vercel free tiers sleep, evict disk, or schedule jobs only on paid plans, and none are hosted in Australia). If you'd rather not manage a VM at all, the fallback is Render's free tier (note: US-hosted, and the scheduler becomes unreliable on free plans).
+
+**Stack:** Python + FastAPI serving a lightweight frontend, **SQLite with FTS5** for full-text search (speaker, keyword, date-range), `httpx` + BeautifulSoup to scrape the meetings page, `pypdf` for text extraction, and APScheduler for the weekly refresh (with a cron alternative).
+
+A few honest caveats before the code: BCC publishes these minutes as public documents, but you should check the site's terms of use before launching publicly, keep the crawler polite (it only fetches ~2 pages per week, so it is very gentle), and note that **speaker attribution is heuristic** — the minutes aren't consistently formatted, so the parser assigns text to speakers when it recognises speaker markers (e.g. `Cr Smith:` or `The LORD MAYOR (Cr Adrian Schrinner):`) and marks the rest "Unattributed". Full-text search still covers unattributed text.
+
+Before you deploy — I spotted two bugs in what I just generated while reviewing my own code, and I've fixed them in a revised version: (1) the old dead-code `index_document` function used malformed SQL (now removed), and (2) the FTS5 sync triggers referenced a column that didn't match the table layout, which would have crashed the first run (now the `chunks` table owns the text column and the triggers keep the search index in sync automatically).
+
+---
+
+is the app/__init__.py file supposed to be empty?
+
+---
+
+Yes, that's intentional. The file is essentially empty (just a marker), and it's standard Python practice. Its only job is to tell Python that the `app` folder is a *package* — a group of modules that can import each other using relative imports like `from .config import MEETINGS_PAGE_URL`. Without it, depending on how the code is run, those relative imports can fail with something like "attempted relative import with no known parent package."
+
+So you should create it, but leave it empty (or at most a one-line comment like `# Marks this directory as a Python package.`). No code needs to go in it. Given your project also ships a `Dockerfile` and `docker-compose.yml`, just make sure the copy step brings it along — `COPY app ./app` in the Dockerfile copies the whole directory including hidden-ish files, so you're fine there. The only classic gotcha is if you zip the project on macOS or commit it with Git and the empty file gets dropped; if that happens, uvicorn will fail at startup with the relative-import error above, and re-adding the empty file fixes it.
+
+One thing worth noting for your own sanity when deploying: if you ever see an `ImportError` mentioning `app.config` on the Oracle VM, check `ls -la app/` first — a missing `__init__.py` is the most common cause.
+
