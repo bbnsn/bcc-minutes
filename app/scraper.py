@@ -131,7 +131,10 @@ def chunk_by_speaker(page_text: str):
         for piece in _word_chunks(head):
             chunks.append(("Unattributed", piece))
         for i, m in enumerate(matches):
-            name = (m.group(1) or m.group(0)).rstrip(":\u2014 \n").strip()
+            raw = (m.group(1) or m.group(0)).rstrip(":\u2014 \n")
+            name = " ".join(raw.split())
+            if name.lower().startswith("the "):
+                name = name[4:].strip()
             end = matches[i + 1].start() if i + 1 < len(matches) else len(page_text)
             body = page_text[m.end(): end].strip()
             chunks.append((name, body))
